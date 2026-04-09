@@ -405,7 +405,8 @@ input[type=date]{color-scheme:dark;}
           Haz clic en 💾 Guardar → luego en ▶️ <strong style="color:var(--txt)">Ejecutar</strong> (para dar permisos) → acepta todos los permisos.<br><br>
 
           <strong style="color:var(--go);font-size:13px;">Paso 3 — Publicar</strong><br>
-          Haz clic en <strong style="color:var(--txt)">Implementar → Nueva implementación</strong> → tipo: <strong style="color:var(--txt)">Aplicación web</strong> → "Quién tiene acceso": <strong style="color:var(--txt)">Cualquier persona</strong> → clic en <strong style="color:var(--txt)">Implementar</strong> → copia la URL y pégala arriba.
+          Haz clic en <strong style="color:var(--txt)">Implementar → Nueva implementación</strong> → tipo: <strong style="color:var(--txt)">Aplicación web</strong> → "Quién tiene acceso": <strong style="color:var(--txt)">Cualquier persona</strong> → clic en <strong style="color:var(--txt)">Implementar</strong> → copia la URL que termina en <strong style="color:var(--txt)">/exec</strong> y pégala arriba.<br><br>
+          <span style="color:var(--or)">Importante:</span> si cambias el código del Script, debes volver a <strong style="color:var(--txt)">Implementar → Administrar implementaciones → Editar → Implementar</strong> para que la nube use la versión nueva.
         </div>
       </div>
     </div>
@@ -465,6 +466,7 @@ const DAYS=['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
 
 let weekData = [];
 let gsUrl = '';
+let lastSyncError = '';
 
 // ═══════════════════════════════════════════
 // INIT
@@ -818,7 +820,7 @@ async function guardarDia() {
       showToast('✅ Guardado en Google Sheets','ok');
     } else {
       setSyncStatus('off','Solo local');
-      showToast('⚠️ Guardado local (sin internet)','info');
+      showToast(lastSyncError||'⚠️ Guardado local (sin conexión a Sheets)','info');
     }
   } else {
     showToast('✅ Guardado localmente','ok');
@@ -831,15 +833,32 @@ async function guardarDia() {
 // ═══════════════════════════════════════════
 async function syncToSheets(record) {
   if(!gsUrl) return false;
+  lastSyncError='';
   try {
     const res = await fetch(gsUrl, {
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      // Evita preflight CORS desde GitHub Pages (Apps Script no responde OPTIONS)
+      headers:{'Content-Type':'text/plain;charset=utf-8'},
       body: JSON.stringify({action:'save', data: record}),
     });
-    const json = await res.json();
+    if(!res.ok){
+      lastSyncError=`❌ Error HTTP ${res.status}`;
+      return false;
+    }
+    const txt = await res.text();
+    let json = null;
+    try{ json = JSON.parse(txt); }catch{
+      lastSyncError='❌ La URL no devolvió JSON (usa /exec)';
+      return false;
+    }
+    if(json && json.status!=='ok'){
+      lastSyncError='❌ Sheets respondió sin guardar';
+    }
     return json.status === 'ok';
-  } catch(e) { return false; }
+  } catch(e) {
+    lastSyncError='❌ Error de red/CORS al guardar';
+    return false;
+  }
 }
 
 async function loadFromSheets() {
@@ -879,7 +898,10 @@ async function testConnection() {
   setSyncStatus('busy','Probando...');
   const ok = await loadFromSheets();
   if(ok!==null){setSyncStatus('on','Conectado ✅');showToast('✅ Conexión exitosa','ok');}
-  else{setSyncStatus('off','Sin conexión');showToast('❌ No se pudo conectar','err');}
+  else{
+    setSyncStatus('off','Sin conexión');
+    showToast('❌ No se pudo conectar. Verifica URL /exec y permisos "Cualquier persona".','err');
+  }
 }
 
 // ═══════════════════════════════════════════
@@ -892,7 +914,7 @@ function clearWeek(){if(!confirm('¿Limpiar todos los días guardados?'))return;
 function loadConfig(){
   try{
     const cfg=JSON.parse(localStorage.getItem(CFG_KEY)||'{}');
-    gsUrl=cfg.gsUrl||'';
+    gsUrl=normalizeGsUrl(cfg.gsUrl||'');
     if(gsUrl){
       document.getElementById('gs-url').value=gsUrl;
       setSyncStatus('on','Google Sheets');
@@ -901,10 +923,28 @@ function loadConfig(){
   }catch{}
 }
 function saveConfig(){
-  gsUrl=document.getElementById('gs-url')?.value||'';
+  gsUrl=normalizeGsUrl(document.getElementById('gs-url')?.value||'');
+  const input=document.getElementById('gs-url');
+  if(input) input.value=gsUrl;
   try{localStorage.setItem(CFG_KEY,JSON.stringify({gsUrl}));}catch{}
-  if(gsUrl){setSyncStatus('on','Configurado ✅');document.getElementById('sync-status-note').textContent='☁️ Google Sheets conectado';}
+  if(gsUrl){
+    const isExec = /\/exec(?:\?|$)/.test(gsUrl);
+    if(!isExec){
+      setSyncStatus('off','URL inválida');
+      document.getElementById('sync-status-note').textContent='⚠️ Usa la URL terminada en /exec';
+      showToast('⚠️ Pega la URL de implementación que termina en /exec','info');
+      return;
+    }
+    setSyncStatus('on','Configurado ✅');
+    document.getElementById('sync-status-note').textContent='☁️ Google Sheets conectado';
+  }
   else{setSyncStatus('off','Sin nube');}
+}
+
+function normalizeGsUrl(url){
+  const v=String(url||'').trim();
+  if(!v) return '';
+  return v.replace(/\/+$/,'');
 }
 
 function setSyncStatus(state, lbl) {
@@ -1025,7 +1065,15 @@ function showToast(msg,type='ok'){
 // ═══════════════════════════════════════════
 function getScriptCode(){
   return `function doPost(e){
-  var data=JSON.parse(e.postData.contents);
+  var data={};
+  try{
+    data=JSON.parse((e.postData&&e.postData.contents)||'{}');
+  }catch(err){
+    data=e.parameter||{};
+  }
+  if(!data||!data.data){
+    return ContentService.createTextOutput(JSON.stringify({status:'error',message:'No data'})).setMimeType(ContentService.MimeType.JSON);
+  }
   var ss=SpreadsheetApp.getActiveSpreadsheet();
   var sh=ss.getSheetByName('Datos')||ss.insertSheet('Datos');
   if(sh.getLastRow()===0)sh.appendRow(['fecha','cajero','cl_ef','cl_pos','cl_prop','sq_ef','sq_pos','sq_prop','bar_total','bar_sc','saved_at']);
